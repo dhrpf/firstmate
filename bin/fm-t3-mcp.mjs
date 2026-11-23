@@ -208,6 +208,7 @@ const READ_LIMIT_MAX = 100;
 const DRIVERS = {
   claude: { driverKind: "claudeAgent", effortOption: "effort" },
   codex: { driverKind: "codex", effortOption: "reasoningEffort" },
+  agy: { driverKind: "antigravity", effortOption: "thought_level" },
 };
 const REPEATABLE = new Set(["option", "thread", "escalated"]);
 // Every MCP session this invocation opened, ended when the verb returns.
@@ -772,7 +773,7 @@ function optionProblem(model, option) {
 async function resolveSelection(flags) {
   const harness = need(flags, "harness");
   const driver = DRIVERS[harness];
-  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude and codex harnesses, not '${harness}'`);
+  if (!driver) throw new Refusal("harness_unsupported", `backend=t3code supports only the claude, codex, and agy harnesses, not '${harness}'`);
   const instanceId = need(flags, "instance");
   const wantModel = need(flags, "model");
   const effort = need(flags, "effort");

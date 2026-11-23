@@ -363,8 +363,13 @@ test_model_selection_table() {
   assert_contains "$out" "runs the codex driver, not claudeAgent" "the refusal names the driver T3's catalog reports"
   rm -f "$CONFIG/t3code-instances"
   t3_world_set 'w.projects[0].defaultModelSelection = { instanceId: "claudeAgent", model: "claude-sonnet-5" }'
+  out=$(t3_run 'fm_backend_t3code_model_selection agy gemini-4-neon high proj-1')
+  [ "$out" = '{"instanceId":"antigravity","model":"gemini-4-neon","options":[{"id":"thought_level","value":"high"}]}' ] \
+    || fail "agy effort should ride options id thought_level, got '$out'"
+  out=$(t3_run 'fm_backend_t3code_model_selection agy gemini-4-neon max proj-1' 2>&1) && fail "agy max must be refused"
+  assert_contains "$out" "cannot pass effort 'max' to harness 'agy'" "the agy max refusal must name the harness and value"
   out=$(t3_run 'fm_backend_t3code_model_selection pi x high proj-1' 2>&1) && fail "a non-T3 harness must be refused"
-  assert_contains "$out" "only the claude and codex harnesses" "the harness refusal must name the supported set"
+  assert_contains "$out" "only the claude, codex, and agy harnesses" "the harness refusal must name the supported set"
   t3_world_set 'w.projects[0].defaultModelSelection = null'
   out=$(t3_run 'fm_backend_t3code_model_selection claude default default proj-1' 2>&1) && fail "model default with no project default must be refused"
   assert_contains "$out" "has no default model; pass --model" "the default-model refusal must name the fix"

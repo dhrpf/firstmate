@@ -136,13 +136,35 @@ test_plan_only_exclusion_is_exact_name() {
 
 test_guard_never_classifies_mcp_tools() {
   # An MCP server names its own tools; a task or agent noun there is common and
-  # has nothing to do with fleet dispatch.
+  # has nothing to do with fleet dispatch. T3 Code's own read/inspect/cancel
+  # tools stay allowed too across Claude and Antigravity naming formats.
   local tool
   for tool in mcp__linear__list_issues mcp__tracker__create_task \
-              mcp__acme__spawn_agent mcp__slack__slack_send_message; do
+              mcp__acme__spawn_agent mcp__slack__slack_send_message \
+              mcp__t3-code__t3_thread_read mcp__t3-code__task_status \
+              mcp__t3-code__task_cancel mcp__t3-code__orchestrator_capabilities \
+              mcp__t3-code__t3_worktree_status mcp__t3-code__list_scheduled_tasks \
+              mcp_t3-code_t3_thread_read mcp_t3-code_task_status \
+              mcp_t3-code_list_scheduled_tasks t3-code.t3_thread_read; do
     expect_allow "MCP tool" "$tool"
   done
-  pass "MCP tool names are never classified as harness delegation"
+  pass "non-creating MCP tools and T3 observe/control tools stay allowed"
+}
+
+test_guard_denies_t3code_work_creation_mcp_tools() {
+  # T3 Code's host orchestration work-creation tools start threads or subagents
+  # outside Firstmate's fleet (no state/<id>.meta, no brief, no watcher) and
+  # must be denied in a primary home across every harness naming shape.
+  local tool
+  for tool in mcp__t3-code__delegate_task mcp__t3-code__t3_thread_launch \
+              mcp__t3-code__create_threads mcp__t3-code__schedule_task \
+              mcp_t3-code_delegate_task mcp_t3-code_t3_thread_launch \
+              mcp_t3-code_create_threads mcp_t3-code_schedule_task \
+              t3-code.delegate_task t3-code.t3_thread_launch; do
+    expect_deny "T3 work-creation MCP tool" "$tool"
+  done
+  expect_allow "T3 work-creation escape hatch" mcp__t3-code__delegate_task FM_ALLOW_SUBAGENT=1
+  pass "T3 Code host work-creation MCP tools are denied in primary homes and honor the escape hatch"
 }
 
 test_deny_message_defers_to_intake_classification() {
@@ -282,6 +304,7 @@ test_guard_allows_ordinary_and_observe_only_tools
 test_guard_allows_session_local_todo_tools
 test_plan_only_exclusion_is_exact_name
 test_guard_never_classifies_mcp_tools
+test_guard_denies_t3code_work_creation_mcp_tools
 test_deny_message_defers_to_intake_classification
 test_escape_hatch_allows_deliberate_use
 test_task_worktree_and_non_firstmate_repo_are_inert

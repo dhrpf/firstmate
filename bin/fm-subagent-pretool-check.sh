@@ -151,24 +151,43 @@ fi
 LC_ALL=C NORMALIZED=$(printf '%s' "$TOOL" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
 
 # An MCP tool belongs to an external integration, not to the harness's own
-# delegation surface, and its name is chosen by that server. Never classify one
-# here: an MCP server with a task or agent noun in a tool name is common and
-# blocking it would be a false positive with no bearing on fleet dispatch.
+# delegation surface, and its name is chosen by that server - except for T3
+# Code's own host orchestration work-creation tools (delegate_task,
+# t3_thread_launch, create_threads, schedule_task), which create threads or
+# subagents outside Firstmate's fleet (no state/<id>.meta, no brief, and no
+# watcher). Block those specific T3 host work-creation tools in a primary home
+# while leaving T3's read/inspect/cancel tools and every other MCP server alone.
+MATCHED=""
 case "$TOOL" in
-  mcp__*) exit 0 ;;
+  mcp__t3-code__delegate_task | mcp_t3-code_delegate_task | t3-code.delegate_task)
+    MATCHED=delegate_task
+    ;;
+  mcp__t3-code__t3_thread_launch | mcp_t3-code_t3_thread_launch | t3-code.t3_thread_launch)
+    MATCHED=t3_thread_launch
+    ;;
+  mcp__t3-code__create_threads | mcp_t3-code_create_threads | t3-code.create_threads)
+    MATCHED=create_threads
+    ;;
+  mcp__t3-code__schedule_task | mcp_t3-code_schedule_task | t3-code.schedule_task)
+    MATCHED=schedule_task
+    ;;
+  mcp__* | mcp_*_* | t3-code.*)
+    exit 0
+    ;;
 esac
 
-for allowed in $OBSERVE_ONLY_TOOLS $PLAN_ONLY_TOOLS; do
-  [ "$NORMALIZED" != "$allowed" ] || exit 0
-done
+if [ -z "$MATCHED" ]; then
+  for allowed in $OBSERVE_ONLY_TOOLS $PLAN_ONLY_TOOLS; do
+    [ "$NORMALIZED" != "$allowed" ] || exit 0
+  done
 
-MATCHED=""
-for stem in $DELEGATION_STEMS; do
-  case "$NORMALIZED" in
-    *"$stem"*) MATCHED=$stem; break ;;
-  esac
-done
-[ -n "$MATCHED" ] || exit 0
+  for stem in $DELEGATION_STEMS; do
+    case "$NORMALIZED" in
+      *"$stem"*) MATCHED=$stem; break ;;
+    esac
+  done
+  [ -n "$MATCHED" ] || exit 0
+fi
 
 # The single deliberate escape hatch. It is an environment variable rather than
 # a flag or a state file so it must be set when the session is launched, which

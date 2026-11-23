@@ -81,6 +81,12 @@ const FAKE_PROVIDERS = [
       id, label: id, options: [select("reasoningEffort", ["low", "medium", "high", "xhigh"]), select("serviceTier", ["default", "priority"])],
     })),
   },
+  {
+    providerInstanceId: "antigravity", driverKind: "antigravity", displayName: "Antigravity", constraints: [],
+    models: ["gemini-4-neon", "gemini-4-argon"].map((id) => ({
+      id, label: id, options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"], default: "high" }],
+    })),
+  },
 ];
 
 const caseDir = () => readFileSync(args["case-file"], "utf8").trim();
