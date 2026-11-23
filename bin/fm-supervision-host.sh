@@ -487,7 +487,12 @@ retire_arm() {  # <pid> <output-file>
 }
 
 host_still_owner() {
-  fm_session_lock_owned_by_self "$STATE" || return 1
+  if [ "$PRIMARY" = agy ] && [ -n "${FM_AGY_T3_CLAIM:-}" ]; then
+    # A detached park no longer has the primary in its process ancestry.
+    [ "$PPID" = "${FM_AGY_T3_CLAIM%%:*}" ] && fm_agy_t3_push_current "$STATE" || return 1
+  else
+    fm_session_lock_owned_by_self "$STATE" || return 1
+  fi
   [ -n "$AUTOARM_GEN" ] || return 0
   fm_autoarm_ledger_read "$STATE" || return 1
   [ "$FM_AUTOARM_GEN" = "$AUTOARM_GEN" ] && [ "$FM_AUTOARM_OWNER" = "$AUTOARM_OWNER" ] \

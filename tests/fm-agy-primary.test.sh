@@ -5,6 +5,7 @@
 # PreToolUse --agy seatbelts, session-lock agy ancestry, and supervision model).
 # shellcheck disable=SC2016 # single quotes are deliberate: $FM_HOME expands inside the fake harness child
 set -u
+unset T3CODE_THREAD_ID FM_AGY_ALLOW_T3_PARK
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -389,14 +390,91 @@ test_turnend_guard_agy_fleet_empty_and_healthy_close() {
   out=$(run_agy_stop "$dir" "$payload")
   assert_equals "{}" "$out" "a non-actionable close beside a healthy watcher must return {}"
 
-  dir=$(make_primary_dir "$TMP_ROOT/stop-t3code-standdown")
-  : > "$dir/state/task1.meta"
-  write_arm_fixture "$dir" actionable
-  out=$(T3CODE_THREAD_ID="test-t3-thread" run_agy_stop "$dir" "$payload")
-  assert_equals "{}" "$out" "T3 Code hosted Antigravity must stand down with {} instead of parking synchronously"
-  [ ! -e "$dir/state/arm-ran" ] || fail "T3 Code hosted Antigravity must not start fm-watch-arm.sh in the Stop hook"
   [ ! -e "$dir/state/.turnend-blocks" ] || fail "a healthy close must reset state/.turnend-blocks"
   pass "fm-turnend-guard-agy: returns {} when the fleet is empty or a healthy watcher owns the home"
+}
+
+test_agy_t3_detached_wakes() {
+  local dir
+  dir=$(make_primary_dir "$TMP_ROOT/t3-push")
+  cat > "$dir/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+s=$FM_HOME/state
+printf '%s\n' "$$" >> "$s/arms"
+for ((i=0;i<150;i++)); do
+  [ ! -e "$s/release" ] || { printf 'signal: worker done\n'; exit; }
+  sleep 0.05
+done
+exit 1
+SH
+  cat > "$dir/bin/fm-t3-mcp.mjs" <<'SH'
+#!/usr/bin/env bash
+[ "$#" = 7 ] && [ "$1:$2:$3:$4:$6" = 'send:--thread:primary-thread:--message-file:--client-request-id' ] && [ -n "$7" ] || exit 2
+grep -q 'bin/fm-wake-drain.sh.*open decisions.*WAKE_ACK_REQUIRED' "$5" || exit 2
+printf '%s\n' "$7" >> "$FM_HOME/state/sends"
+exit 7 # Unconfirmed: do not retry.
+SH
+  chmod +x "$dir/bin/fm-watch-arm.sh" "$dir/bin/fm-t3-mcp.mjs"
+  # Exercise the real host's detached ownership check with just its arm stubbed.
+  local f
+  for f in "$ROOT"/bin/*; do
+    [ -e "$dir/bin/${f##*/}" ] || ln -s "$f" "$dir/bin/${f##*/}"
+  done
+  cat > "$dir/exercise" <<'SH'
+set -eu
+s=$FM_HOME/state
+wait_for() { local i; for ((i=0;i<150;i++)); do "$@" && return 0; sleep 0.05; done; printf 'timed out: %s\n' "$*" >&2; exit 1; }
+count() { [ -f "$1" ] && [ "$(wc -l < "$1")" -eq "$2" ]; }
+stop() { local out; out=$(printf '{"terminationReason":"%s"}' "${1:-NO_TOOL_CALL}" | "$FM_HOME/bin/fm-turnend-guard-agy.sh" 2>&1); [ "$out" = '{}' ]; }
+printf '%s\n' "$PPID" > "$s/.lock"
+stop
+[ ! -e "$s/arms" ]
+: > "$s/task.meta"
+stop
+wait_for count "$s/arms" 1
+read -r old < "$s/arms"
+kill -0 "$old" # EOF reached while the arm is still waiting.
+stop
+wait_for count "$s/arms" 2
+! kill -0 "$old" 2>/dev/null || exit 1
+touch "$s/release"
+wait_for count "$s/sends" 1
+wait_for test ! -f "$s/.agy-t3-push-owner"
+rm "$s/release"
+n=2
+for mode in afk lost-lock non-normal empty; do
+  stop
+  n=$((n + 1))
+  wait_for count "$s/arms" "$n"
+  read -r pid < <(tail -1 "$s/arms")
+  case "$mode" in
+    afk) touch "$s/.afk" ;;
+    lost-lock) printf '%s\n' "$$" > "$s/.lock" ;;
+    non-normal) stop USER_CANCELLED ;;
+    empty) rm "$s/task.meta" ;;
+  esac
+  touch "$s/release"
+  wait_for test ! -f "$s/.agy-t3-push-owner"
+  stop USER_CANCELLED
+  wait_for test ! -d "$s/.agy-t3-push-owner.cycle"
+  ! kill -0 "$pid" 2>/dev/null || exit 1
+  rm -f "$s/.afk" "$s/release"
+  printf '%s\n' "$PPID" > "$s/.lock"
+  count "$s/sends" 1
+done
+: > "$s/task.meta"
+touch "$s/release" "$FM_HOME/config/supervision-host"
+stop
+wait_for count "$s/sends" 2
+wait_for test ! -f "$s/.agy-t3-push-owner"
+grep -q 'primary=agy' "$s/.supervision-host.log"
+touch "$FM_HOME/config/supervision-host-off"
+out=$(printf '{"terminationReason":"NO_TOOL_CALL"}' | FM_AGY_ALLOW_T3_PARK=1 "$FM_HOME/bin/fm-turnend-guard-agy.sh")
+[ "$(jq -r .decision <<< "$out")" = continue ]
+SH
+  AGY_CHILD_CMD='. "$FM_HOME/exercise"'
+  run_under_agy FM_HOME="$dir" FM_AGY_PARK_POLL=1 T3CODE_THREAD_ID=primary-thread || fail "T3 detached wake contract"
+  pass "T3 Stop returns before wake, supersedes one arm, sends once and respects stand-down"
 }
 
 test_turnend_guard_agy_non_normal_termination_reasons() {
@@ -628,6 +706,7 @@ fm_test_run \
   test_turnend_guard_agy_supervision_host_park \
   test_turnend_guard_agy_park_timeout_rearms \
   test_turnend_guard_agy_fleet_empty_and_healthy_close \
+  test_agy_t3_detached_wakes \
   test_turnend_guard_agy_non_normal_termination_reasons \
   test_turnend_guard_agy_loop_ceiling \
   test_turnend_guard_agy_supersession \

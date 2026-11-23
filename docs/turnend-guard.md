@@ -556,7 +556,8 @@ Baton invalidation and the `preCompact` surface remain deferred.
 ### Antigravity park
 
 Antigravity CLI evaluates project-local `.agents/hooks.json` (Stop event) at the end of every agent turn.
-Like Cursor, Antigravity does not expose an asynchronous background rewake channel on Stop.
+Inside T3 Code the hook returns `{}` without parking and a detached cycle sends actionable wakes to the primary thread through the home's T3 MCP connection.
+Set `FM_AGY_ALLOW_T3_PARK=1` to opt back into the standalone CLI behavior below.
 `bin/fm-turnend-guard-agy.sh` parks the Stop hook on a tracked child, following the [Cursor park](#cursor-park): `bin/fm-watch-arm.sh`, or `bin/fm-supervision-host.sh park` with `FM_SUPERVISION_HOST_PRIMARY=agy` on a home that runs the supervision host.
 It polls the child every `FM_AGY_PARK_POLL` seconds (default 2) and waits on it under the 28800s hook timeout, so an idle watcher cycle forces no model turn and consumes no `executionNum`; the optional `FM_AGY_PARK_TIMEOUT` bounds the total wait across every attempt:
 

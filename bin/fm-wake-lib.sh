@@ -2427,6 +2427,16 @@ fm_autoarm_session_matches() {  # <state-dir> <identity> [recorded-session-id]
   [ -n "$session_id" ] && fm_session_lock_same_session "$state"
 }
 
+# Detached Antigravity/T3 park authority: the hook published this claim while
+# it still had harness ancestry. Never persist the lock identity (may include argv).
+fm_agy_t3_push_current() {
+  local state=$1
+  [ -n "${FM_AGY_T3_CLAIM:-}" ] && [ ! -e "$state/.afk" ] &&
+    [ "$(cat "$state/.agy-t3-push-owner" 2>/dev/null)" = "$FM_AGY_T3_CLAIM" ] &&
+    [ "$(cat "$state/.lock" 2>/dev/null)" = "${FM_AGY_T3_LOCK_PID:-}" ] &&
+    fm_autoarm_session_matches "$state" "${FM_AGY_T3_LOCK_IDENTITY:-}" "${FM_AGY_T3_SESSION:-}"
+}
+
 # Atomically publish this process as the owner of generation N+1, under one
 # short micro-mutex hold, recording the claimant's Claude session when it names
 # one (an id outside [A-Za-z0-9._-] is recorded as none). Returns 0 with

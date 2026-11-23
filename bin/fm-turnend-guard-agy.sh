@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Antigravity (agy) Stop-parked primary supervision hook (.agents/hooks.json).
 #
+# Inside T3 Code, the default Stop hook detaches the cycle and delivers a
+# wake through T3 MCP instead; FM_AGY_ALLOW_T3_PARK=1 opts into CLI parking.
 # Antigravity evaluates project-local .agents/hooks.json (Stop event) at the
 # end of every agent turn and awaits the hook synchronously. Like Cursor,
 # Antigravity does not expose an asynchronous background rewake channel on
@@ -73,57 +75,106 @@ continue_turn() {  # <reason>
 # shellcheck source=bin/fm-supervision-engine-lib.sh
 . "$SCRIPT_DIR/fm-supervision-engine-lib.sh"
 
-PAYLOAD=$(cat 2>/dev/null || true)
-[ -n "$PAYLOAD" ] || allow_stop
-command -v jq >/dev/null 2>&1 || allow_stop
+# Never park an ACP turn inside T3 Code. Publish the new owner before returning;
+# the child uses a separate process group and inherits none of the hook's stdio.
+T3_OWNER="$STATE/.agy-t3-push-owner"
+t3_turn_end() {
+  local tmp pid previous
+  fm_lock_acquire_wait_max "$T3_OWNER.lock" 1 || return
+  trap 'fm_lock_release "$T3_OWNER.lock"' EXIT
+  if ! fm_session_lock_owned_by_self "$STATE"; then
+    # A different thread may legitimately own this home. Its pusher checks
+    # the original lock identity itself; invalidate only our thread's claim.
+    previous=$(cat "$T3_OWNER" 2>/dev/null) || return
+    [ "${previous#*:*:}" != "$T3CODE_THREAD_ID" ] || rm -f "$T3_OWNER"
+    return
+  fi
+  rm -f "$T3_OWNER" || return
+  [ "$TERM_REASON" = NO_TOOL_CALL ] && [ ! -e "$STATE/.afk" ] && fm_supervision_needed "$STATE" "$GRACE" || return
+  FM_AGY_T3_LOCK_PID=$(cat "$STATE/.lock") || return
+  FM_AGY_T3_LOCK_IDENTITY=$(fm_session_pid_identity "$FM_AGY_T3_LOCK_PID") || return
+  FM_AGY_T3_SESSION=$(fm_session_lock_recorded_session_id "$STATE" || true)
+  fm_session_lock_owned_by_self "$STATE" && [ "$(cat "$STATE/.lock")" = "$FM_AGY_T3_LOCK_PID" ] || return
+  tmp=$(mktemp "$T3_OWNER.XXXXXX") || return
+  FM_AGY_T3_GENERATION="$$-$(date +%s)-${tmp##*.}"
+  export FM_AGY_T3_LOCK_PID FM_AGY_T3_LOCK_IDENTITY FM_AGY_T3_SESSION FM_AGY_T3_GENERATION
+  set -m
+  "$SCRIPT_DIR/fm-turnend-guard-agy.sh" --t3-push </dev/null >/dev/null 2>&1 &
+  pid=$!
+  disown "$pid" 2>/dev/null || true
+  set +m
+  if ! printf '%s:%s:%s\n' "$pid" "$FM_AGY_T3_GENERATION" "$T3CODE_THREAD_ID" > "$tmp" || ! mv -f "$tmp" "$T3_OWNER"; then
+    rm -f "$tmp"
+  fi
+}
 
-fm_primary_scope_matches "$FM_ROOT" "$STATE" || allow_stop
+T3_PUSH=0
+if [ "${1:-}" = --t3-push ]; then
+  T3_PUSH=1
+  FM_AGY_T3_CLAIM="$$:${FM_AGY_T3_GENERATION:?}:${T3CODE_THREAD_ID:?}"
+  export FM_AGY_T3_CLAIM
+  # Join only after publication. Serialize actual cycles, not hook returns:
+  # a successor must not attach to the watcher its predecessor is retiring.
+  fm_lock_acquire_wait_max "$T3_OWNER.lock" 2 || exit 0
+  fm_lock_release "$T3_OWNER.lock"
+  until fm_lock_try_acquire "$T3_OWNER.cycle"; do
+    fm_agy_t3_push_current "$STATE" || exit 0
+    sleep 0.1
+  done
+else
+  PAYLOAD=$(cat 2>/dev/null || true)
+  [ -n "$PAYLOAD" ] || allow_stop
+  command -v jq >/dev/null 2>&1 || allow_stop
 
-TERM_REASON=$(printf '%s' "$PAYLOAD" | jq -r '.terminationReason // empty' 2>/dev/null || true)
-if [ -n "$TERM_REASON" ] && [ "$TERM_REASON" != "NO_TOOL_CALL" ]; then
-  allow_stop
+  fm_primary_scope_matches "$FM_ROOT" "$STATE" || allow_stop
+
+  TERM_REASON=$(printf '%s' "$PAYLOAD" | jq -r '.terminationReason // empty' 2>/dev/null || true)
+  if [ -n "${T3CODE_THREAD_ID:-}" ] && [ "${FM_AGY_ALLOW_T3_PARK:-0}" != 1 ]; then
+    t3_turn_end
+    allow_stop
+  fi
+  if [ -n "$TERM_REASON" ] && [ "$TERM_REASON" != "NO_TOOL_CALL" ]; then
+    allow_stop
+  fi
+
+  EXEC_NUM=$(printf '%s' "$PAYLOAD" | jq -r 'if (.executionNum | type) == "number" then (.executionNum | floor | tostring) else "" end' 2>/dev/null || true)
+
+  if ! fm_session_lock_owned_by_self "$STATE"; then
+    LOCK_PID=$(cat "$STATE/.lock" 2>/dev/null || true)
+    fm_session_pid_valid "$LOCK_PID" || allow_stop
+    fm_harness_pid_alive "$LOCK_PID" && allow_stop
+    "$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || allow_stop
+    fm_session_lock_owned_by_self "$STATE" || allow_stop
+  fi
+
+  # Away mode owns the watcher and its own triage; never park and never wake.
+  [ -e "$STATE/.afk" ] && allow_stop
+
+  # The ceiling bounds hook-driven turns. Reaching it while supervision is still
+  # needed is told once, loudly, instead of supervision going quiet unannounced.
+  if [ -n "$EXEC_NUM" ] && [ "$EXEC_NUM" -ge "$LOOP_CEILING" ]; then
+    [ "$EXEC_NUM" -eq "$LOOP_CEILING" ] || allow_stop
+    fm_supervision_needed "$STATE" "$GRACE" || allow_stop
+    continue_turn "FIRSTMATE SUPERVISION FOLLOW-UP CEILING REACHED - this session has taken $EXEC_NUM consecutive hook-driven turns, so automatic wake delivery stops here to bound the loop. Queued wakes stay durable: run bin/fm-wake-drain.sh, handle them, and run its exact WAKE_ACK_REQUIRED command. Supervision resumes automatically at the next turn end after the captain's next message."
+  fi
+
+  if ! fm_supervision_needed "$STATE" "$GRACE"; then
+    rm -f "$STATE/.turnend-blocks" 2>/dev/null || true
+    allow_stop
+  fi
+
+  mkdir -p "$STATE" 2>/dev/null || true
+  PARK_OWNER_FILE="$STATE/.agy-park-owner"
+  PARK_OWNER="$$:$(date +%s):${RANDOM:-0}"
+  printf '%s\n' "$PARK_OWNER" > "$PARK_OWNER_FILE"
 fi
-
-EXEC_NUM=$(printf '%s' "$PAYLOAD" | jq -r 'if (.executionNum | type) == "number" then (.executionNum | floor | tostring) else "" end' 2>/dev/null || true)
-
-if ! fm_session_lock_owned_by_self "$STATE"; then
-  LOCK_PID=$(cat "$STATE/.lock" 2>/dev/null || true)
-  fm_session_pid_valid "$LOCK_PID" || allow_stop
-  fm_harness_pid_alive "$LOCK_PID" && allow_stop
-  "$SCRIPT_DIR/fm-lock.sh" >/dev/null 2>&1 || allow_stop
-  fm_session_lock_owned_by_self "$STATE" || allow_stop
-fi
-
-# Away mode owns the watcher and its own triage; never park and never wake.
-[ -e "$STATE/.afk" ] && allow_stop
-
-# Inside T3 Code (antigravity-acp), a synchronous Stop-hook park keeps the
-# provider turn open, traps follow-up user messages in Steer, and hits T3
-# Code's 15-minute silence timeout. Stand down unless explicitly opted in.
-if [ -n "${T3CODE_THREAD_ID:-}" ] && [ "${FM_AGY_ALLOW_T3_PARK:-0}" != "1" ]; then
-  allow_stop
-fi
-
-# The ceiling bounds hook-driven turns. Reaching it while supervision is still
-# needed is told once, loudly, instead of supervision going quiet unannounced.
-if [ -n "$EXEC_NUM" ] && [ "$EXEC_NUM" -ge "$LOOP_CEILING" ]; then
-  [ "$EXEC_NUM" -eq "$LOOP_CEILING" ] || allow_stop
-  fm_supervision_needed "$STATE" "$GRACE" || allow_stop
-  continue_turn "FIRSTMATE SUPERVISION FOLLOW-UP CEILING REACHED - this session has taken $EXEC_NUM consecutive hook-driven turns, so automatic wake delivery stops here to bound the loop. Queued wakes stay durable: run bin/fm-wake-drain.sh, handle them, and run its exact WAKE_ACK_REQUIRED command. Supervision resumes automatically at the next turn end after the captain's next message."
-fi
-
-if ! fm_supervision_needed "$STATE" "$GRACE"; then
-  rm -f "$STATE/.turnend-blocks" 2>/dev/null || true
-  allow_stop
-fi
-
-mkdir -p "$STATE" 2>/dev/null || true
-PARK_OWNER_FILE="$STATE/.agy-park-owner"
-PARK_OWNER="$$:$(date +%s):${RANDOM:-0}"
-printf '%s\n' "$PARK_OWNER" > "$PARK_OWNER_FILE"
 
 park_still_ours() {
-  [ "$(cat "$PARK_OWNER_FILE" 2>/dev/null || true)" = "$PARK_OWNER" ]
+  if [ "$T3_PUSH" = 1 ]; then
+    fm_agy_t3_push_current "$STATE" && fm_supervision_needed "$STATE" "$GRACE"
+  else
+    [ "$(cat "$PARK_OWNER_FILE" 2>/dev/null || true)" = "$PARK_OWNER" ] && fm_session_lock_owned_by_self "$STATE"
+  fi
 }
 
 ARM_OUT=
@@ -138,7 +189,25 @@ if fm_supervision_host_enabled "$CONFIG" agy; then
 fi
 
 # Never leave a park child or its capture file behind, on any exit path.
-trap '[ -n "$ARM_PID" ] && kill "$ARM_PID" 2>/dev/null; [ -n "$ARM_OUT" ] && rm -f "$ARM_OUT" 2>/dev/null; :' EXIT
+cleanup_park() {
+  if [ -n "$ARM_PID" ]; then
+    kill "$ARM_PID" 2>/dev/null || true
+    [ "$T3_PUSH" != 1 ] || wait "$ARM_PID" 2>/dev/null || true
+  fi
+  [ -z "$ARM_OUT" ] || rm -f "$ARM_OUT"
+  if [ "$T3_PUSH" = 1 ]; then
+    fm_lock_release "$T3_OWNER.cycle"
+    if fm_lock_acquire_wait_max "$T3_OWNER.lock" 1; then
+      [ "$(cat "$T3_OWNER" 2>/dev/null)" != "$FM_AGY_T3_CLAIM" ] || rm -f "$T3_OWNER"
+      fm_lock_release "$T3_OWNER.lock"
+    fi
+  fi
+}
+trap cleanup_park EXIT
+if [ "$T3_PUSH" = 1 ]; then
+  trap 'exit 0' TERM HUP INT
+  park_still_ours || exit 0
+fi
 
 waited=0
 attempt=0
@@ -155,10 +224,11 @@ while [ "$attempt" -lt "$ARM_ATTEMPTS" ]; do
   while kill -0 "$ARM_PID" 2>/dev/null; do
     # Stand down when a newer Stop claimed the baton, the session lock moved,
     # or away mode started and its daemon now owns the watcher.
-    if ! park_still_ours || ! fm_session_lock_owned_by_self "$STATE" || [ -e "$STATE/.afk" ]; then
+    if ! park_still_ours || [ -e "$STATE/.afk" ]; then
       allow_stop
     fi
     if [ "$PARK_TIMEOUT" -gt 0 ] && [ "$waited" -ge "$PARK_TIMEOUT" ]; then
+      [ "$T3_PUSH" != 1 ] || exit 0
       kill "$ARM_PID" 2>/dev/null
       ARM_PID=
       continue_turn "[supervision-park] No actionable wake arrived within ${PARK_TIMEOUT}s while supervision is still needed. End your turn briefly so the Antigravity Stop hook can re-park on the next turn boundary."
@@ -173,6 +243,9 @@ while [ "$attempt" -lt "$ARM_ATTEMPTS" ]; do
   park_still_ours || allow_stop
   [ -e "$STATE/.afk" ] && allow_stop
 
+  if [ "$T3_PUSH:$HOST_MODE" = 1:1 ] && grep -q '^supervision-host stood down:' "$ARM_OUT"; then
+    exit 0
+  fi
   if grep -Eq "$ACTIONABLE_RE" "$ARM_OUT" 2>/dev/null; then
     ACTIONABLE=1
     break
@@ -208,6 +281,13 @@ if ! fm_supervision_needed "$STATE" "$GRACE"; then
 fi
 
 if [ "$ACTIONABLE" -eq 1 ]; then
+  if [ "$T3_PUSH" = 1 ]; then
+    # Send once, never retry an unconfirmed delivery or relay watcher output.
+    printf '%s\n' 'Firstmate watcher wake: run bin/fm-wake-drain.sh first, handle all emitted wakes and open decisions, then run its exact WAKE_ACK_REQUIRED command.' > "$ARM_OUT" || exit 1
+    park_still_ours || exit 0
+    "$SCRIPT_DIR/fm-t3-mcp.mjs" send --thread "$T3CODE_THREAD_ID" --message-file "$ARM_OUT" --client-request-id "fm-agy-wake-$FM_AGY_T3_GENERATION"
+    exit $?
+  fi
   if [ "$HOST_MODE" -eq 1 ]; then
     WAKE=$(awk '/^supervision-host:/ { print; next } /^(signal:|stale:|check:|heartbeat)/ && shown++ < 8' "$ARM_OUT" 2>/dev/null)
   else
@@ -227,5 +307,6 @@ fi
 
 # The park could not establish supervision: the shared guard owns the bounded
 # repair nag and its {} fail-open.
+[ "$T3_PUSH" != 1 ] || exit 0
 printf '%s' "$PAYLOAD" | "$SCRIPT_DIR/fm-turnend-guard.sh" --agy
 exit 0
