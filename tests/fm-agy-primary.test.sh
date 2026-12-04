@@ -430,7 +430,18 @@ printf '%s\n' "$PPID" > "$s/.lock"
 stop
 [ ! -e "$s/arms" ]
 : > "$s/task.meta"
+rm "$s/.lock"
 stop
+[ ! -e "$s/.lock" ] && [ ! -e "$s/.agy-t3-push-owner" ] || exit 1
+printf 'invalid\n' > "$s/.lock"
+stop
+[ "$(cat "$s/.lock")" = invalid ] && [ ! -e "$s/.agy-t3-push-owner" ] || exit 1
+# The previous harness has exited; the resumed thread gets no SessionStart.
+true & dead=$!
+wait "$dead"
+printf '%s\n' "$dead" > "$s/.lock"
+stop
+[ "$(cat "$s/.lock")" = "$PPID" ] && [ -s "$s/.agy-t3-push-owner" ] || exit 1
 wait_for count "$s/arms" 1
 read -r old < "$s/arms"
 kill -0 "$old" # EOF reached while the arm is still waiting.

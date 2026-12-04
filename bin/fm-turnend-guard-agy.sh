@@ -83,7 +83,17 @@ continue_turn() {  # <reason>
 # the child uses a separate process group and inherits none of the hook's stdio.
 T3_OWNER="$STATE/.agy-t3-push-owner"
 t3_turn_end() {
-  local tmp pid previous
+  local tmp pid previous recorded
+  # Reclaim before taking the push mutex. fm-lock checks the observed dead
+  # PID again under its own claim lock; publication rechecks ownership below.
+  if [ "$TERM_REASON" = NO_TOOL_CALL ] && ! fm_session_lock_owned_by_self "$STATE" &&
+    [ -f "$STATE/.lock" ] && [ ! -L "$STATE/.lock" ] &&
+    recorded=$(cat "$STATE/.lock" 2>/dev/null) && fm_session_pid_valid "$recorded"; then
+    fm_session_lock_pid_verdict "$recorded"
+    if [ "$FM_SESSION_LOCK_PID_VERDICT" = dead ]; then
+      "$SCRIPT_DIR/fm-lock.sh" --reclaim-dead "$recorded" >/dev/null 2>&1 || return
+    fi
+  fi
   fm_lock_acquire_wait_max "$T3_OWNER.lock" 1 || return
   trap 'fm_lock_release "$T3_OWNER.lock"' EXIT
   if ! fm_session_lock_owned_by_self "$STATE"; then

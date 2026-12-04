@@ -44,6 +44,7 @@
 # re-anchors.
 #
 # Usage: fm-lock.sh           acquire; exit 1 unless ownership is verified
+#        fm-lock.sh --reclaim-dead <pid>   acquire only over this exact dead owner.
 #        fm-lock.sh status    print holder and liveness; always exits 0.
 #                             A held lock is not proof the holder is consuming
 #                             wakes. Machine-readable lock fields live on
@@ -257,7 +258,7 @@ refuse_live_owner() {  # <recorded-pid>
   exit 1
 }
 
-if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
+if [ "${1:-}" != --reclaim-dead ] && [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
   old=$(cat "$LOCK" 2>/dev/null || true)
   if [ "$old" = "$me" ] || fm_session_lock_owned_by_self "$STATE"; then
     confirm_own_lock "$old"
@@ -278,6 +279,15 @@ if [ "$CLAIM_LOCK_HELD" -ne 1 ]; then
     fm_lock_acquire_wait "$CLAIM_LOCK" --refuse-unreapable || exit 1
   fi
   CLAIM_LOCK_HELD=1
+fi
+
+# A resumed T3 thread may reclaim only the same dead PID it observed, not
+# acquire a free home or re-anchor a live owner that won the claim race.
+if [ "${1:-}" = --reclaim-dead ]; then
+  [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && fm_session_pid_valid "${2:-}" &&
+    [ "$(cat "$LOCK" 2>/dev/null)" = "$2" ] || exit 1
+  fm_session_lock_pid_verdict "$2"
+  [ "$FM_SESSION_LOCK_PID_VERDICT" = dead ] || exit 1
 fi
 
 if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
